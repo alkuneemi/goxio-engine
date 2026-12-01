@@ -2,6 +2,7 @@
 # Omxio pre-push guard (2026-12-01)
 # Rejects pushing sahab_*, cco_*, or *BOXONLY* paths to any remote
 # other than alkuneemi/omxio-customer-modules.
+# Ends by falling through so a hook chained by install-pre-push.sh can run.
 set -euo pipefail
 
 RULE_AR='قاعدة إلزامية من المالك (2026-12-01): ممنوع تثبيت أو نشر أي وحدة أومكسيو على أي قالب أو سيرفر قبل ما يكون كودها نفسه مرفوع على GitHub. الوحدات العامة: alkuneemi/omxio90-addons (فرع مستقل + PR، الفرع الافتراضي night-20261114). وحدات العملاء الخاصة (sahab_* و cco_* و *BOXONLY*): المستودع الخاص المقفول alkuneemi/omxio-customer-modules فقط، مع حذف أي أسرار. ارفع بعد كل خطوة بناء. ممنوع الدمج أو force-push أو النشر بدون موافقة المالك.'
@@ -10,6 +11,10 @@ RULE_EN='Mandatory owner rule (2026-12-01): Do not install or deploy any Omxio m
 
 remote_name="${1:-}"
 remote_url="${2:-}"
+
+if [ -z "$remote_url" ] && [ -n "$remote_name" ]; then
+    remote_url=$(git remote get-url "$remote_name" 2>/dev/null || true)
+fi
 
 normalize_repo() {
     local url="$1"
@@ -55,42 +60,40 @@ is_restricted_path() {
     return 1
 }
 
-# If this remote is the private customer repo, allow (secrets should still be stripped by the bot).
-if is_customer_repo "$remote_url"; then
-    exit 0
-fi
+# If this remote is the private customer repo, skip the path check.
+# Secrets must still be stripped by the bot before pushing.
+# Fall through afterwards so a chained pre-push hook can still run.
+if ! is_customer_repo "$remote_url"; then
+    empty_tree=$(git hash-object -t tree /dev/null)
 
-empty_tree=$(git hash-object -t tree /dev/null)
-
-blocked=""
-while read -r local_ref local_sha remote_ref remote_sha; do
-    [ -n "${local_ref:-}" ] || continue
-    # deleting a remote ref
-    if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
-        continue
-    fi
-    if [ -z "${remote_sha:-}" ] || [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
-        range="${empty_tree}..${local_sha}"
-    else
-        range="${remote_sha}..${local_sha}"
-    fi
-    # List paths introduced or changed in this push
-    while IFS= read -r path; do
-        [ -n "$path" ] || continue
-        if is_restricted_path "$path"; then
-            blocked="${blocked}${path}"$'\n'
+    blocked=""
+    while read -r local_ref local_sha remote_ref remote_sha; do
+        [ -n "${local_ref:-}" ] || continue
+        # deleting a remote ref
+        if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
+            continue
         fi
-    done < <(git diff-tree --no-commit-id --name-only -r "$range" 2>/dev/null || git log --pretty=format: --name-only "$range")
-done
+        if [ -z "${remote_sha:-}" ] || [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
+            range="${empty_tree}..${local_sha}"
+        else
+            range="${remote_sha}..${local_sha}"
+        fi
+        # List paths introduced or changed in this push
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            if is_restricted_path "$path"; then
+                blocked="${blocked}${path}"$'\n'
+            fi
+        done < <(git diff-tree --no-commit-id --name-only -r "$range" 2>/dev/null || git log --pretty=format: --name-only "$range")
+    done
 
-if [ -n "$blocked" ]; then
-    uniq_blocked=$(printf '%s' "$blocked" | sed '/^$/d' | sort -u)
-    printf 'ERROR: pre-push blocked. Customer-private paths cannot be pushed to %s\n' "${remote_url:-<unknown-remote>}" >&2
-    printf 'Remote: %s (%s)\n' "$remote_name" "$remote_url" >&2
-    printf 'Allowed destination: alkuneemi/omxio-customer-modules only (secrets must be removed).\n' >&2
-    printf '\nBlocked paths:\n%s\n\n' "$uniq_blocked" >&2
-    printf '%s\n\n%s\n' "$RULE_AR" "$RULE_EN" >&2
-    exit 1
+    if [ -n "$blocked" ]; then
+        uniq_blocked=$(printf '%s' "$blocked" | sed '/^$/d' | sort -u)
+        printf 'ERROR: pre-push blocked. Customer-private paths cannot be pushed to %s\n' "${remote_url:-<unknown-remote>}" >&2
+        printf 'Remote: %s (%s)\n' "$remote_name" "$remote_url" >&2
+        printf 'Allowed destination: alkuneemi/omxio-customer-modules only (secrets must be removed).\n' >&2
+        printf '\nBlocked paths:\n%s\n\n' "$uniq_blocked" >&2
+        printf '%s\n\n%s\n' "$RULE_AR" "$RULE_EN" >&2
+        exit 1
+    fi
 fi
-
-exit 0
