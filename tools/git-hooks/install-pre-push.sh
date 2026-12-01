@@ -76,13 +76,18 @@ is_ours() {
 install_into() {
     local repo="$1"
     local hook_path marker chained
-    hook_path=$(git -C "$repo" rev-parse --git-path hooks/pre-push 2>/dev/null) || return 1
+    hook_path=$(git -C "$repo" rev-parse --git-path hooks/pre-push 2>/dev/null) || {
+        echo "FAIL  $repo  (cannot resolve hooks path)"
+        return 1
+    }
     # rev-parse may return a relative path
     case "$hook_path" in
         /*) ;;
         *) hook_path="$repo/$hook_path" ;;
     esac
-    mkdir -p "$(dirname "$hook_path")"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        mkdir -p "$(dirname "$hook_path")"
+    fi
 
     if [ -e "$hook_path" ] || [ -L "$hook_path" ]; then
         if grep -q 'Omxio pre-push guard (2026-12-01)' "$hook_path" 2>/dev/null; then
@@ -160,5 +165,13 @@ fi
 
 echo "Found ${#FOUND[@]} clone(s). dry_run=$DRY_RUN"
 for repo in "${FOUND[@]+"${FOUND[@]}"}"; do
-    install_into "$repo"
+    echo "CANDIDATE $repo  origin=$(git -C "$repo" remote get-url origin 2>/dev/null || echo none)"
 done
+failed=0
+for repo in "${FOUND[@]+"${FOUND[@]}"}"; do
+    if ! install_into "$repo"; then
+        failed=$((failed + 1))
+    fi
+done
+echo "Done. failed=$failed"
+[ "$failed" -eq 0 ]
