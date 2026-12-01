@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Omxio pre-push guard (2026-12-01)
+# Rejects pushing sahab_*, cco_*, or *BOXONLY* paths to any remote
+# other than alkuneemi/omxio-customer-modules.
+set -euo pipefail
+
+RULE_AR='قاعدة إلزامية من المالك (2026-12-01): ممنوع تثبيت أو نشر أي وحدة أومكسيو على أي قالب أو سيرفر قبل ما يكون كودها نفسه مرفوع على GitHub. الوحدات العامة: alkuneemi/omxio90-addons (فرع مستقل + PR، الفرع الافتراضي night-20261114). وحدات العملاء الخاصة (sahab_* و cco_* و *BOXONLY*): المستودع الخاص المقفول alkuneemi/omxio-customer-modules فقط، مع حذف أي أسرار. ارفع بعد كل خطوة بناء. ممنوع الدمج أو force-push أو النشر بدون موافقة المالك.'
+
+RULE_EN='Mandatory owner rule (2026-12-01): Do not install or deploy any Omxio module to any template or server until that exact code is on GitHub. Public modules: alkuneemi/omxio90-addons (feature branch + PR; default branch night-20261114). Customer-private modules (sahab_*, cco_*, *BOXONLY*): private repo alkuneemi/omxio-customer-modules only, with all secrets removed. Push after every build step. No merge, force-push, or deploy without the owner'\''s approval.'
+
+remote_name="${1:-}"
+remote_url="${2:-}"
+
+normalize_repo() {
+    local url="$1"
+    url="${url%.git}"
+    url="${url%/}"
+    url=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')
+    url="${url#git@}"
+    url="${url#ssh://git@}"
+    url="${url#ssh://}"
+    url="${url#https://}"
+    url="${url#http://}"
+    url="${url#github.com:}"
+    url="${url#github.com/}"
+    # drop credentials if present (user:token@host/...)
+    url="${url#*@}"
+    printf '%s' "$url"
+}
+
+is_customer_repo() {
+    local n
+    n=$(normalize_repo "$1")
+    case "$n" in
+        alkuneemi/omxio-customer-modules|github.com/alkuneemi/omxio-customer-modules)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_restricted_path() {
+    local path="$1"
+    local base
+    base=$(basename "$path")
+    case "$base" in
+        sahab_*|cco_*|*BOXONLY*) return 0 ;;
+    esac
+    # also match directory components, e.g. addons/sahab_foo/models/a.py
+    case "$path" in
+        sahab_*|*/sahab_*|cco_*|*/cco_*|*BOXONLY*) return 0 ;;
+    esac
+    return 1
+}
+
+# If this remote is the private customer repo, allow (secrets should still be stripped by the bot).
+if is_customer_repo "$remote_url"; then
+    exit 0
+fi
+
+empty_tree=$(git hash-object -t tree /dev/null)
+
+blocked=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -n "${local_ref:-}" ] || continue
+    # deleting a remote ref
+    if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
+        continue
+    fi
+    if [ -z "${remote_sha:-}" ] || [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
+        range="${empty_tree}..${local_sha}"
+    else
+        range="${remote_sha}..${local_sha}"
+    fi
+    # List paths introduced or changed in this push
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if is_restricted_path "$path"; then
+            blocked="${blocked}${path}"$'\n'
+        fi
+    done < <(git diff-tree --no-commit-id --name-only -r "$range" 2>/dev/null || git log --pretty=format: --name-only "$range")
+done
+
+if [ -n "$blocked" ]; then
+    uniq_blocked=$(printf '%s' "$blocked" | sed '/^$/d' | sort -u)
+    printf 'ERROR: pre-push blocked. Customer-private paths cannot be pushed to %s\n' "${remote_url:-<unknown-remote>}" >&2
+    printf 'Remote: %s (%s)\n' "$remote_name" "$remote_url" >&2
+    printf 'Allowed destination: alkuneemi/omxio-customer-modules only (secrets must be removed).\n' >&2
+    printf '\nBlocked paths:\n%s\n\n' "$uniq_blocked" >&2
+    printf '%s\n\n%s\n' "$RULE_AR" "$RULE_EN" >&2
+    exit 1
+fi
+
+exit 0
